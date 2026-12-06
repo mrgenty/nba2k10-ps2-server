@@ -600,7 +600,35 @@ class Session:
         self.srv.reported.add(match)
         log(f"MATCH REPORT {match.hex()} from {self.user}: {length} bytes")
         self.srv.apply_record_ops(body)
-        self.srv.league_result(match)
+        # league games are counted from 0x25 (on_25), not from friendly matches
+
+    def on_24(self, r):
+        """League match start (no reply case in FUN_001ebbe0), like 0x53: 8-byte match id,
+        u32 ?, u32 user id, u32 0, cstr name[16]. Only logged."""
+        log(f"LEAGUE MATCH START from {self.user}: {r.rest().hex()}")
+
+    def on_25(self, r):
+        """League match report (FUN_0018e1f8 -> FUN_001ef768/808/8b8): 8-byte match id
+        (same as 0x24), u16 ranked (1 = counts for the league), then 0x20 bytes, the same
+        from both players: u32 home team, u32 away team, u32 league id, u32 week (member
+        state +0), u32 ?, u32 home score, u32 away score, u16, u16. A finished game adds
+        ~2.5 KB more (box score?), saved to data/league_reports/ for later.
+        A game that did not finish sends 0-0 (and 1, 1). The client waits on
+        "Sending game report" until 0xa5 {u32} arrives (callback ignores it)."""
+        match, ranked = r.raw(8), r.u16()
+        home_team, away_team, lid, week, unk, hs, as_, f1, f2 = (
+            r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.u16(), r.u16())
+        extra = r.rest()
+        log(f"LEAGUE REPORT from {self.user}: match {match.hex()} league {lid} ranked {ranked} "
+            f"week {week}: team {home_team} {hs} - {as_} team {away_team} ({unk}, {f1}, {f2}) "
+            f"+{len(extra)} bytes")
+        self.send(0xa5, Writer().u32(1).bytes())
+        if extra:
+            d = ROOT / "data" / "league_reports"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / f"{lid}_{week}_{match.hex()}_{self.user}.bin").write_bytes(extra)
+        if ranked and (hs or as_):
+            self.srv.league_report(lid, week, home_team, away_team, hs, as_)
 
     def on_55(self, r):
         """Match message (flags 2): u32 kind (2 = player joined, 3 = match closed),
@@ -766,15 +794,23 @@ class Session:
             # next unplayed game against each other member.
             _week, myteam = struct.unpack_from("<Ii", data)
             lg = next((x for x in leagues if x.get("status") == 1 and me in x["members"]), None)
-            w2, sent = Writer(), []
-            for g in (self.srv.league_games(lg) if lg else []):
-                if g["played"] or me not in (g["home_uid"], g["away_uid"]):
-                    continue
+            w2, sent, left = Writer(), [], {}
+            todo = [g for g in (self.srv.league_games(lg) if lg else [])
+                    if not g["played"] and me in (g["home_uid"], g["away_uid"])]
+            for g in todo:
                 opp = g["away"] if g["home_uid"] == me else g["home"]
-                if opp in [o for _, o in sent]:
+                left[opp] = left.get(opp, 0) + 1
+            for g in todo:
+                opp = g["away"] if g["home_uid"] == me else g["home"]
+                if opp in [x[1] for x in sent]:
                     continue
-                sent.append((g["no"], opp))
-                w2.u32(g["no"]).u32(opp & 0xFFFF)
+                home = g["home_uid"] == me
+                sent.append((g["no"], opp, left[opp], "home" if home else "away"))
+                # bits 16-30 = games left against this opponent ("N games left"),
+                # bit 31 = I play at home (FUN_0018b958 picks home/away teams with it:
+                # both sides must agree, otherwise the P2P game never syncs)
+                w2.u32(g["no"]).u32((opp & 0xFFFF) | (min(left[opp], 0x7FFF) << 16)
+                                    | (0x80000000 if home else 0))
             w = Writer().u32(len(sent)).raw(w2.bytes())
             log(f"LEAGUE opponents of {self.user} (team {myteam}): {sent}")
         elif code == 38:
@@ -981,6 +1017,33 @@ class Server:
                         "played": res is not None, "hs": res[0] if res else 0,
                         "as": res[1] if res else 0})
         return out
+
+    def league_report(self, lid, week, home_team, away_team, hs, as_):
+        """Save a finished league game (0x25): game number `week`, scores already
+        home / away. Both players report it: the first one counts, the second is only
+        compared."""
+        lg = next((x for x in self.accounts.data.get("_leagues", [])
+                   if x.get("id") == lid and x.get("status") == 1), None)
+        if not lg:
+            return
+        g = next((g for g in self.league_games(lg) if g["no"] == week), None)
+        if not g:
+            log(f"LEAGUE {lid} report: no game {week}")
+            return
+        if (g["home"], g["away"]) != (home_team, away_team):
+            log(f"LEAGUE {lid} game {week}: teams {home_team}/{away_team} differ from "
+                f"schedule {g['home']}/{g['away']}")
+        if g["played"]:
+            same = [g["hs"], g["as"]] == [hs, as_]
+            log(f"LEAGUE {lid} game {week}: second report {hs}-{as_} ({'same' if same else 'DIFFERENT'})")
+            return
+        lg.setdefault("results", {})[str(g["idx"])] = [hs, as_]
+        rec = lg.setdefault("record", {})
+        win, lose = (g["home_uid"], g["away_uid"]) if hs > as_ else (g["away_uid"], g["home_uid"])
+        rec.setdefault(win, [0, 0])[0] += 1
+        rec.setdefault(lose, [0, 0])[1] += 1
+        self.accounts.save()
+        log(f"LEAGUE {lid} game {week}: {hs}-{as_} saved")
 
     def league_result(self, match: bytes):
         """A finished match between two members of a running league counts as their next
