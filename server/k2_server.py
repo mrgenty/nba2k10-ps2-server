@@ -1059,6 +1059,23 @@ class Session:
         else:
             log(f"LEAGUE RPC code {code}: no answer implemented")
 
+    def on_26(self, r):
+        """League stats download, part 1 (FUN_00431c48 -> FUN_001ef9c0): u32 league id,
+        u32 member state +0. Answer 0xa6 (FUN_001ebbe0): u16 n (bit 15 = last packet),
+        n * {u32 team, u8 count, count * u32 team stats} -> FUN_001926f8; the last
+        packet ends with callback(0, 0) = done. Then the client asks 0x27."""
+        lid, week = r.u32(), r.u32()
+        log(f"LEAGUE {lid} team stats download (week {week}): none kept yet")
+        self.send(0xA6, Writer().u16(0x8000).bytes(), seq=self.cur_seq)
+
+    def on_27(self, r):
+        """League stats download, part 2 (FUN_001ef908): u32 league id, u32 member
+        state +0. Answer 0xa7 like 0xa6: n * {u32 player, u8 count, count * {u8 stat
+        (< 0x11, table 0x528460), u32 value}} -> FUN_001927a0."""
+        lid, week = r.u32(), r.u32()
+        log(f"LEAGUE {lid} player stats download (week {week}): none kept yet")
+        self.send(0xA7, Writer().u16(0x8000).bytes(), seq=self.cur_seq)
+
     def on_22(self, r):
         """League mail and news RPC: u32 code + data. Answer 0xa2: u32 code + data,
         parsed by the table at 0x9aa050. Strings are UTF-16 with a 00 00 end, dates
