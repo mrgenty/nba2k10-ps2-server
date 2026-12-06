@@ -627,8 +627,11 @@ class Session:
             d = ROOT / "data" / "league_reports"
             d.mkdir(parents=True, exist_ok=True)
             (d / f"{lid}_{week}_{match.hex()}_{self.user}.bin").write_bytes(extra)
-        if ranked and (hs or as_):
-            self.srv.league_report(lid, week, home_team, away_team, hs, as_)
+        if hs or as_:
+            if ranked:
+                self.srv.league_report(lid, week, home_team, away_team, hs, as_)
+            else:  # playoff game: week = series index, unk = game id (FUN_0018c218)
+                self.srv.playoff_report(lid, week, unk, hs, as_)
 
     def on_55(self, r):
         """Match message (flags 2): u32 kind (2 = player joined, 3 = match closed),
@@ -718,10 +721,32 @@ class Session:
             log(f"LEAGUE LEAVE {lid} by {self.user}: {'ok' if ok else 'not a member'}")
             w = Writer().u32(1 if ok else 0)
         elif code in (19, 24):
-            # playoff state, u32 league id. 19 (FUN_0018be48 -> FUN_0018ab18): i32 n,
-            # n * 0x28-byte series (+0x18 u8 round, +0x1d winner...). 24 (FUN_0018adc8
-            # -> FUN_0018ac98): i32 n, n * {u32 round, u32, u32}. No playoffs yet.
-            w = Writer().u32(0)
+            # Playoff bracket, u32 league id. 19 (FUN_0018be48 -> FUN_0018ab18): i32 n,
+            # n * 0x28 series {8-byte id A, 8-byte id B, u32 next game id, u16 team A,
+            # u16 team B, u8 series index (FUN_0018b8e0: final 63, semis 61-62, ...),
+            # u8, u8 wins A, u8 wins B, u8, u8 series over, u16 year/month/day, 4 pad}.
+            # 24 (FUN_0018adc8 -> FUN_0018ac98), same order: i32 n, n * {u32 series
+            # index, u32 wins A, u32 wins B}. The Programma shows the last round that
+            # has a series (FUN_0016eff0); A is at home when wins A + wins B is even
+            # (FUN_0018c218).
+            lid = struct.unpack_from("<I", data)[0]
+            lg = next((x for x in leagues if x["id"] == lid), None)
+            series = (lg or {}).get("playoffs", {}).get("series", [])
+            w = Writer().u32(len(series))
+            today = dt.date.today()
+            for sr in series:
+                if code == 19:
+                    teams = lg.get("teams", {})
+                    uid = lambda u: bytes.fromhex(u) if u else bytes(8)
+                    team = lambda u: teams.get(u, 0) if u else 0xFFFF  # bye: "[Empty]"
+                    w.raw(uid(sr["a"])).raw(uid(sr["b"]))
+                    w.u32(self.srv.playoff_game_id(sr))
+                    w.u16(team(sr["a"])).u16(team(sr["b"]))
+                    w.u8(sr["idx"]).u8(0).u8(sr["wa"]).u8(sr["wb"]).u8(0).u8(1 if sr["done"] else 0)
+                    w.u16(today.year).u16(today.month).u16(today.day).u32(0)
+                else:
+                    w.u32(sr["idx"]).u32(sr["wa"]).u32(sr["wb"])
+            log(f"LEAGUE {lid} playoffs (code {code}): {[(x['idx'], x['wa'], x['wb']) for x in series]}")
         elif code == 13:
             # standings (FUN_001a2bb0 -> FUN_001a2a70), u32 league id: i32 n,
             # n * 0x20 {cstr name[0x10]?, u32 team (FUN_001a2d18, matched with the
@@ -904,12 +929,19 @@ class Session:
                 # (FUN_0018b400). We send the current week, today, current week, weeks.
                 # +10 = current week (the Programma opens on it, FUN_0016f0a0), +11 =
                 # number of weeks (FUN_0016e098, the week selector wraps there).
-                games = self.srv.league_games(lg) if lg and lg.get("status") == 1 else []
+                # In the playoffs (and after the final) +10 = 0: the Programma then
+                # shows the bracket from code 19 (FUN_0016f338 -> FUN_0016eff0) and
+                # lobby challenges start the next playoff game (FUN_0018c218).
+                games = self.srv.league_games(lg) if lg and lg.get("status") in (1, 2) else []
                 weeks = max((g["no"] for g in games), default=1)
                 cur = next((g["no"] for g in games if not g["played"]), weeks)
-                w = Writer().u32(1 if lg else 0).u32(cur)
+                w = Writer().u32(1 if lg else 0)
                 today = dt.date.today()  # shown in the schedule as u16 year, month, day
-                w.u16(today.year).u16(today.month).u16(today.day).u8(min(cur, 255)).u8(min(weeks, 255))
+                if lg and lg.get("playoffs"):
+                    w.u32(weeks + 1).u16(today.year).u16(today.month).u16(today.day).u8(0).u8(0)
+                else:
+                    w.u32(cur).u16(today.year).u16(today.month).u16(today.day)
+                    w.u8(min(cur, 255)).u8(min(weeks, 255))
                 log(f"LEAGUE {lid} info: {'found' if lg else 'unknown id'}")
         if w is not None:
             self.send(0xA1, Writer().u32(code).raw(w.bytes()).bytes(), seq=self.cur_seq)
@@ -1014,12 +1046,13 @@ class Server:
         the results saved in lg["results"] (game number -> [home score, away score])."""
         blob = bytes.fromhex(lg.get("schedule", ""))
         teams = lg.get("teams", {})
+        weeks = self.league_setting(lg, 0x54, 1)  # games in the season (entry +0x5c)
         out = []
         for i in range(0x208, len(blob) - 3, 4):
             no, h, a, _ = blob[i:i + 4]
             if no in (0, 0xFF):
                 break  # end of the schedule (the rest of the 0x3168 buffer is junk)
-            if h >= len(lg["members"]) or a >= len(lg["members"]):
+            if h >= len(lg["members"]) or a >= len(lg["members"]) or (weeks and no > weeks):
                 continue
             hu, au = lg["members"][h], lg["members"][a]
             res = lg.get("results", {}).get(str(len(out)))
@@ -1028,6 +1061,136 @@ class Server:
                         "played": res is not None, "hs": res[0] if res else 0,
                         "as": res[1] if res else 0})
         return out
+
+    @staticmethod
+    def league_setting(lg, off, size=4):
+        """A value of the stored league creation request (0x278 bytes)."""
+        req = bytes.fromhex(lg.get("request", "")).ljust(0x278, bytes(1))
+        return int.from_bytes(req[off:off + size], "little")
+
+    @staticmethod
+    def playoff_size(lg):
+        """Bracket size: the setting (request +0x68, entry +0x60 bits 24-29) cut to the
+        smallest bracket that holds every member, never under 4: the bracket page only
+        has layouts for 64/32/16/8/4 teams (table 0x5274d8, FUN_00183108) and draws
+        nothing for 2. Empty seeds are byes. 0 = no playoffs."""
+        want = Server.league_setting(lg, 0x68) & 0x3F
+        if want < 2 or len(lg["members"]) < 2:
+            return 0
+        p = 4
+        while p < 64 and p < want and p < len(lg["members"]):
+            p *= 2
+        return p
+
+    @staticmethod
+    def playoff_rounds(p):
+        """Rounds of the bracket, as the client counts them (FUN_0018b808)."""
+        half, u = p >> 1, 0
+        if half > 1:
+            u = 1
+            while (1 << u) < half:
+                u += 1
+        return u + 1
+
+    @staticmethod
+    def series_index(rounds, rnd, slot):
+        """Series number of a bracket slot (FUN_0018b8e0): final 63, semis 61-62..."""
+        v = 1
+        for _ in range(rnd + 6 - rounds):
+            v = v + 32 - v // 2
+        return v + slot
+
+    def new_series(self, rounds, rnd, slot, a, b):
+        """A bracket series; a missing team (None) is a bye: already won by the other."""
+        sr = {"idx": self.series_index(rounds, rnd, slot), "round": rnd, "slot": slot,
+              "a": a, "b": b, "wa": 0, "wb": 0, "done": False}
+        if a is None or b is None:
+            sr.update(done=True, winner=a or b, wa=1 if a else 0, wb=0 if a else 1)
+        return sr
+
+    def playoff_advance(self, lg):
+        """While the last round is complete, start the next one (or crown the winner)."""
+        po = lg["playoffs"]
+        while True:
+            rnd = max(x["round"] for x in po["series"])
+            cur = sorted([x for x in po["series"] if x["round"] == rnd], key=lambda x: x["slot"])
+            if not all(x["done"] for x in cur):
+                return
+            if rnd + 1 >= po["rounds"]:
+                lg["status"] = 2
+                lg["champion"] = cur[0]["winner"]
+                log(f"LEAGUE {lg['id']} champion: {lg['champion']}")
+                return
+            for slot in range(len(cur) // 2):
+                pair = [cur[2 * slot]["winner"], cur[2 * slot + 1]["winner"]]
+                a, b = sorted(pair, key=lambda u: po["seed"].get(u, 99) if u else 999)
+                po["series"].append(self.new_series(po["rounds"], rnd + 1, slot, a, b))
+            log(f"LEAGUE {lg['id']} playoffs round {rnd + 2} ready")
+
+    @staticmethod
+    def playoff_game_id(sr):
+        return 0x10000 + sr["idx"] * 0x100 + sr["wa"] + sr["wb"] + 1
+
+    def league_check_season(self, lg):
+        """When every regular season game is played, seed the playoffs by record
+        (wins, then fewer losses) in the usual bracket order (1-8, 4-5, 2-7, 3-6)."""
+        if lg.get("status") != 1 or lg.get("playoffs"):
+            return
+        games = self.league_games(lg)
+        if not games or not all(g["played"] for g in games):
+            return
+        p = self.playoff_size(lg)
+        rec = lg.get("record", {})
+        order = sorted(lg["members"], key=lambda u: (-rec.get(u, [0, 0])[0], rec.get(u, [0, 0])[1]))
+        if not p:
+            lg["status"] = 2
+            lg["champion"] = order[0]
+            log(f"LEAGUE {lg['id']} season over, no playoffs: champion {order[0]}")
+            return
+        seeds = [1]
+        while len(seeds) < p:
+            n = len(seeds) * 2
+            seeds = [x for sd in seeds for x in (sd, n + 1 - sd)]
+        rounds = self.playoff_rounds(p)
+        series = []
+        seeded = lambda n: order[n - 1] if n <= len(order) else None  # None = bye
+        for slot in range(p // 2):
+            series.append(self.new_series(rounds, 0, slot, seeded(seeds[2 * slot]),
+                                          seeded(seeds[2 * slot + 1])))
+        lg["playoffs"] = {"size": p, "rounds": rounds,
+                          "best_of": max(1, self.league_setting(lg, 0x60) & 0xF),
+                          "seed": {u: i + 1 for i, u in enumerate(order)},
+                          "series": series, "games": []}
+        log(f"LEAGUE {lg['id']} regular season over: playoffs {p} teams, {rounds} rounds, "
+            f"best of {lg['playoffs']['best_of']}: {[(x['idx'], x['a'], x['b']) for x in series]}")
+        self.playoff_advance(lg)
+
+    def playoff_report(self, lid, idx, game_id, sa, sb):
+        """A playoff game (0x25 with ranked 0): scores of team A / team B of series
+        `idx`. Both players report it: count it once per game id."""
+        lg = next((x for x in self.accounts.data.get("_leagues", []) if x.get("id") == lid), None)
+        po = (lg or {}).get("playoffs")
+        sr = next((x for x in (po or {}).get("series", []) if x["idx"] == idx), None)
+        if not sr:
+            log(f"LEAGUE {lid} playoff report: no series {idx}")
+            return
+        key = f"{idx}:{game_id}"
+        if key in po["games"] or sr["done"]:
+            log(f"LEAGUE {lid} playoff series {idx}: second report {sa}-{sb}")
+            return
+        po["games"].append(key)
+        if sa > sb:
+            sr["wa"] += 1
+        else:
+            sr["wb"] += 1
+        need = po["best_of"] // 2 + 1
+        if max(sr["wa"], sr["wb"]) >= need:
+            sr["done"] = True
+            sr["winner"] = sr["a"] if sr["wa"] > sr["wb"] else sr["b"]
+        log(f"LEAGUE {lid} playoff series {idx}: {sa}-{sb}, wins {sr['wa']}-{sr['wb']}"
+            f"{' -> winner ' + sr['winner'] if sr['done'] else ''}")
+        self.playoff_advance(lg)
+        self.accounts.save()
 
     def league_report(self, lid, week, home_team, away_team, hs, as_):
         """Save a finished league game (0x25): game number `week`, scores already
@@ -1053,6 +1216,7 @@ class Server:
         win, lose = (g["home_uid"], g["away_uid"]) if hs > as_ else (g["away_uid"], g["home_uid"])
         rec.setdefault(win, [0, 0])[0] += 1
         rec.setdefault(lose, [0, 0])[1] += 1
+        self.league_check_season(lg)
         self.accounts.save()
         log(f"LEAGUE {lid} game {week}: {hs}-{as_} saved")
 
@@ -1178,7 +1342,8 @@ class Server:
         e[0x5f] = req[0x4c]
         bits = ((u16(0x50) & 0xF) | (u32(0x58) & 0xF) << 4 | (lg.get("status", 0) & 0xF) << 8
                 | (u32(0x5c) & 1) << 12 | (u32(0x60) & 0xF) << 16 | (u32(0x64) & 0xF) << 20
-                | (u32(0x68) & 0x3F) << 24 | (u16(0x52) & 0xF) << 32)
+                | ((Server.playoff_size(lg) if lg.get("status", 0) else u32(0x68)) & 0x3F) << 24
+                | (u16(0x52) & 0xF) << 32)
         struct.pack_into("<Q", e, 0x60, bits)
         return bytes(e)
 
