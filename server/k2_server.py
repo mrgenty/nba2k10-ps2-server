@@ -187,6 +187,7 @@ class Session:
         self.srv.stamp_online(acc)
         w = Writer().u32(0).cstr(acc["user"]).u32(acc["id"]).u32(0)
         self.send(ptype, w.bytes())
+        self.srv.push_presence(self.uid.hex())
 
     # --- type 0x7e: keepalive --------------------------------------------------
     def on_7e(self, r):
@@ -194,8 +195,21 @@ class Session:
 
     # --- post-login requests: the answer type is request | 0x80 ----------------
     # Empty lists for now; the client handlers are FUN_001e9dd8 / FUN_001ebbe0.
-    def on_41(self, r):  # friends list -> 0xc1: u32 count, entries
-        self.send(0xC1, Writer().u32(0).bytes())
+    def on_41(self, r):
+        """Friends list (FUN_001e95d0, sent after login) -> 0xc1 (FUN_001e9dd8): u32 n,
+        n * {8-byte id, char name[16], u32 flags, u16, u64, u16 len, data}. Flags
+        (FUN_0019bc20): 1 online, 2 playing, 0x10 joinable, 0x200000 friend request
+        received (Accept / Decline), 0x100000 request sent; 0x10000-0x80000 game
+        invites."""
+        me = self.uid.hex() if self.uid else ""
+        rel = self.srv.friends_of(me)
+        w = Writer().u32(len(rel))
+        for other in rel:
+            name = self.srv.user_name(other)
+            w.raw(bytes.fromhex(other)).raw(name.encode("latin-1", "replace")[:15].ljust(16, bytes(1)))
+            w.u32(self.srv.friend_flags(me, other)).u16(0).raw(bytes(8)).u16(0)
+        self.send(0xC1, w.bytes())
+        log(f"FRIENDS of {self.user}: {rel}")
 
     def on_2f(self, r):  # -> 0xaf (FUN_001e9aa8): u32 count, 8-byte entries
         self.send(0xAF, Writer().u32(0).bytes())
@@ -423,10 +437,33 @@ class Session:
             self.send(0x86, Writer().raw(i).u32(1).bytes())
 
     def on_40(self, r):
-        """Message to another user (FUN_001eaa30 / FUN_001ed5c0, flags 2):
-        u32 kind, 8-byte target id, rest. Delivered as 0xc0? (handler: u32 + rest)."""
-        kind, target = r.u32(), r.raw(8)
-        log(f"MSG 0x40 kind={kind} target={target.hex()} rest={r.rest().hex()}")
+        """Friend operation (FUN_001eaa30 / FUN_001ed5c0, flags 2): u32 op, 8-byte
+        target id, rest. Ops: 0 send friend request, 1 decline, 2 accept, 7 cancel
+        request / remove friend, 8 block, 9 request by name (UTF-16 name after a zero
+        id), 5 presence (zero id), 3 / 4 / 6 game invites. Answer 0xc0 {u32 result,
+        rest} to the callback of slot 0x2c (FUN_00158448: 0 = ok, else "Unable to add
+        %s as a friend. %s")."""
+        op, target = r.u32(), r.raw(8).hex()
+        me = self.uid.hex() if self.uid else ""
+        err = ""
+        if op == 9:
+            name = r.wstr() if len(r.rest()) >= 2 else ""
+            acc = self.srv.accounts.get(name)
+            target = struct.pack("<II", acc["id"], 0).hex() if acc else ""
+            err = "" if acc else "User not found."
+        log(f"FRIEND op {op} by {self.user} -> {self.srv.user_name(target) if target else '-'} ({target})")
+        if op in (0, 9) and not err:
+            err = self.srv.friend_request(me, target)
+        elif op == 2:
+            self.srv.friend_set(me, target, "friend")
+        elif op in (1, 7):
+            self.srv.friend_set(me, target, None)
+        elif op == 8:
+            self.srv.friend_set(me, target, "blocked")
+        w = Writer().u32(1 if err else 0)
+        if err:
+            w.wstr(err)
+        self.send(0xC0, w.bytes(), seq=self.cur_seq)
 
     # --- lobbies / rooms ("Sale d'attesa") -----------------------------------
     def user_entry(self):
@@ -563,6 +600,7 @@ class Session:
         """User state: 1 = in lobby, 3 = playing."""
         self.state = r.u32()
         log(f"STATE {self.user} = {self.state}")
+        self.srv.push_presence(self.uid.hex() if self.uid else "")
 
     def on_09(self, r):
         """Live score, ~every minute: u16 0x1c, u32 ?, cstr[4] home, cstr[4] away,
@@ -1206,6 +1244,8 @@ class Server:
             del self.sessions[sess.uid]
         if sess.acc:
             self.stamp_online(sess.acc)
+        if sess.uid:
+            self.push_presence(sess.uid.hex())
         for gid in [k for k, g in self.games.items() if g["host"] is sess]:
             log(f"GAME {gid.hex()} removed (host left)")
             del self.games[gid]
@@ -1660,6 +1700,75 @@ class Server:
     @staticmethod
     def pack_date(d: dt.date) -> bytes:
         return struct.pack("<HBB", d.year, d.day, d.month)
+
+    # --- friends ----------------------------------------------------------------
+    # accounts["_friends"][me][other] = "friend" | "sent" | "received" | "blocked"
+    def user_name(self, uid_hex):
+        for k, a in self.accounts.data.items():
+            if not k.startswith("_") and struct.pack("<II", a["id"], 0).hex() == uid_hex:
+                return a["user"]
+        return "?"
+
+    def friends_of(self, me):
+        rel = self.accounts.data.get("_friends", {}).get(me, {})
+        return [o for o, v in rel.items() if v in ("friend", "sent", "received")]
+
+    def friend_flags(self, me, other):
+        rel = self.accounts.data.get("_friends", {}).get(me, {}).get(other)
+        f = {"sent": 0x100000, "received": 0x200000}.get(rel, 0)
+        sess = self.sessions.get(bytes.fromhex(other))
+        if sess:
+            f |= 1 | (2 if getattr(sess, "state", 0) == 3 else 0)
+        return f
+
+    def friend_set(self, a, b, rel):
+        """Set the relation a -> b and the matching b -> a (None = remove)."""
+        fr = self.accounts.data.setdefault("_friends", {})
+        back = {"friend": "friend", "sent": "received", "received": "sent"}.get(rel)
+        for x, y, v in ((a, b, rel), (b, a, back)):
+            d = fr.setdefault(x, {})
+            if v is None:
+                if d.get(y) != "blocked" or x == a:
+                    d.pop(y, None)
+            else:
+                d[y] = v
+        self.accounts.save()
+        log(f"FRIENDS {self.user_name(a)} -> {self.user_name(b)}: {rel}")
+
+    def friend_request(self, me, target):
+        """Error text, or '' after storing the request and telling the target."""
+        fr = self.accounts.data.setdefault("_friends", {})
+        if not target or target == "00" * 8 or self.user_name(target) == "?":
+            return "User not found."
+        if target == me:
+            return "You cannot add yourself."
+        if fr.get(target, {}).get(me) == "blocked":
+            return "Request not accepted."
+        cur = fr.get(me, {}).get(target)
+        if cur == "friend":
+            return "Already on your friends list."
+        if cur == "received":  # they asked first: become friends
+            self.friend_set(me, target, "friend")
+            return ""
+        self.friend_set(me, target, "sent")
+        for who, other in ((target, me), (me, target)):
+            sess = self.sessions.get(bytes.fromhex(who))
+            if sess:  # 0xc2 adds one entry: {8-byte id, UTF-16 name, u32 flags}
+                sess.send(0xC2, Writer().raw(bytes.fromhex(other)).wstr(self.user_name(other))
+                          .u32(self.friend_flags(who, other)).bytes())
+        return ""
+
+    def push_presence(self, uid_hex):
+        """0xc3 to each online friend: {8-byte id, u32 flags (low 16 bits replace the
+        entry's, FUN_001e97f0), u16, u64, u16 len, data}."""
+        if not uid_hex:
+            return
+        for other, rel in self.accounts.data.get("_friends", {}).get(uid_hex, {}).items():
+            sess = self.sessions.get(bytes.fromhex(other))
+            if sess and rel in ("friend", "sent", "received"):
+                f = self.friend_flags(other, uid_hex) & 0xFFFF
+                sess.send(0xC3, Writer().raw(bytes.fromhex(uid_hex)).u32(f).u16(0)
+                          .raw(bytes(8)).u16(0).bytes())
 
     def stamp_online(self, acc):
         acc["last_online"] = dt.date.today().isoformat()
