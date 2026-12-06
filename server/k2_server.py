@@ -743,7 +743,8 @@ class Session:
                     w.u32(self.srv.playoff_game_id(sr))
                     w.u16(team(sr["a"])).u16(team(sr["b"]))
                     w.u8(sr["idx"]).u8(0).u8(sr["wa"]).u8(sr["wb"]).u8(0).u8(1 if sr["done"] else 0)
-                    w.u16(today.year).u16(today.month).u16(today.day).u32(0)
+                    due = self.srv.week_deadline(lg, f"po{sr['round']}")
+                    w.u16(due.year).u16(due.month).u16(due.day).u32(0)
                 else:
                     w.u32(sr["idx"]).u32(sr["wa"]).u32(sr["wb"])
             log(f"LEAGUE {lid} playoffs (code {code}): {[(x['idx'], x['wa'], x['wb']) for x in series]}")
@@ -986,11 +987,18 @@ class Session:
                 cur = next((g["no"] for g in games if not g["played"]), weeks)
                 w = Writer().u32(1 if lg else 0)
                 today = dt.date.today()  # shown in the schedule as u16 year, month, day
+                # The date is the "Week %d - Play By %s" deadline of the Programma
+                # (FUN_0016f0e0 copies it from the member state, FUN_0016e238).
                 if lg and lg.get("playoffs"):
-                    w.u32(weeks + 1).u16(today.year).u16(today.month).u16(today.day).u8(0).u8(0)
+                    rnd = max(x["round"] for x in lg["playoffs"]["series"])
+                    due = self.srv.week_deadline(lg, f"po{rnd}") if lg.get("status") == 1 else today
+                    w.u32(weeks + 1).u16(due.year).u16(due.month).u16(due.day).u8(0).u8(0)
                 else:
-                    w.u32(cur).u16(today.year).u16(today.month).u16(today.day)
+                    due = self.srv.week_deadline(lg, str(cur)) if lg and lg.get("status") == 1 else today
+                    w.u32(cur).u16(due.year).u16(due.month).u16(due.day)
                     w.u8(min(cur, 255)).u8(min(weeks, 255))
+                if lg:
+                    self.srv.accounts.save()
                 log(f"LEAGUE {lid} info: {'found' if lg else 'unknown id'}")
         if w is not None:
             self.send(0xA1, Writer().u32(code).raw(w.bytes()).bytes(), seq=self.cur_seq)
@@ -1052,7 +1060,20 @@ class Session:
             acc["_mail"] = [m for m in mail if not (m["id"] == mid and m["to"] == me)]
             self.srv.accounts.save()
         elif code == 4:
-            w = Writer().u32(0)
+            # Page of the transaction log (FUN_001829d8 -> FUN_001828d8): u32 league
+            # id, u32 page, u32 rows wanted (0x11: 16 shown + 1 to know there is a next
+            # page). Row 0x18: u32 id, u16 year, u8 month, u8 day, u8 h, u8 m, u8 s, u8,
+            # u32 type (ADD / DROP / TRADE, table 0x978da0), u32 team, u32 player slot
+            # in that team (FUN_00182e00: team struct +slot*4, FUN_00182e80 shows the
+            # team's user and name).
+            lid, page, count = struct.unpack_from("<III", data)
+            lg = next((x for x in acc.get("_leagues", []) if x["id"] == lid), None)
+            rows = list(reversed((lg or {}).get("transactions", [])))[page * 16:page * 16 + count]
+            w = Writer().u32(len(rows))
+            for t in rows:
+                w.u32(t["id"]).raw(self.srv.pack_when(t["when"]))
+                w.u32(t["type"]).u32(t["team"]).u32(t["slot"])
+            log(f"LEAGUE {lid} transactions page {page}: {len(rows)} rows")
         elif code == 5:
             lid, first, count = struct.unpack_from("<III", data)
             lg = next((x for x in acc.get("_leagues", []) if x["id"] == lid), None)
@@ -1201,6 +1222,25 @@ class Server:
         self.accounts.save()
         return True
 
+    def log_transaction(self, lg, kind, team, slot, pid):
+        """A row of the league transaction log: kind 0 ADD, 1 DROP, 2 TRADE."""
+        acc = self.accounts.data
+        tid = acc.get("_next_transaction", 1)
+        acc["_next_transaction"] = tid + 1
+        lg.setdefault("transactions", []).append({
+            "id": tid, "type": kind, "team": team, "slot": slot, "player": pid,
+            "when": dt.datetime.now().isoformat(timespec="seconds")})
+
+    @staticmethod
+    def week_deadline(lg, key):
+        """'Play By' date of a week (or playoff round): the day it became the current
+        one plus the league's days per week (request +0x58, entry +0x60 bits 4-7)."""
+        days = Server.league_setting(lg, 0x58) & 0xF or 7
+        seen = lg.setdefault("week_start", {})
+        if key not in seen:
+            seen[key] = dt.date.today().isoformat()
+        return dt.date.fromisoformat(seen[key]) + dt.timedelta(days=days)
+
     def apply_trade(self, lg, t):
         """Move the players between the two teams' saved lineups (code 40/41 blobs):
         roster entries (at 0x8c) change team, and in the rows a player who left is
@@ -1229,6 +1269,9 @@ class Server:
             keep = [e for e in keep if struct.unpack_from("<H", e, 4)[0] not in out]
             keep += [entries.get(p, struct.pack("<IHH", 0, p, 0)) for p in inc]
             keep = keep[:20]
+            ids = [struct.unpack_from("<H", e, 4)[0] for e in keep]
+            for pid in inc:
+                self.log_transaction(lg, 2, int(k), ids.index(pid) if pid in ids else 0, pid)
             b[0x8c:0x90 + 8 * 20] = struct.pack("<I", len(keep)) + b"".join(keep).ljust(8 * 20, bytes(1))
             swap = dict(zip(out, inc))
             for i in range(35):
