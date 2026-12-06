@@ -207,7 +207,8 @@ class Session:
         for other in rel:
             name = self.srv.user_name(other)
             w.raw(bytes.fromhex(other)).raw(name.encode("latin-1", "replace")[:15].ljust(16, bytes(1)))
-            w.u32(self.srv.friend_flags(me, other)).u16(0).raw(bytes(8)).u16(0)
+            flags, title, gid = self.srv.invite_info(other, me)
+            w.u32(self.srv.friend_flags(me, other) | flags).u16(title).raw(gid).u16(0)
         self.send(0xC1, w.bytes())
         log(f"FRIENDS of {self.user}: {rel}")
 
@@ -384,6 +385,23 @@ class Session:
         the last 4 numeric attributes of the host's game (..., 1000, 100)."""
         a, maxres, n, alen = r.u32(), r.u32(), r.u32(), r.u32()
         filt = r.raw(alen)
+        if a == 1 and n == 1 and alen >= 16:
+            # Join a friend's game (FUN_001a5098 -> FUN_0019d218): one filter, the game
+            # id from the friend's presence. Values: 3 numbers + a 0xb0-byte blob (u16
+            # length + data); FUN_0019d218 wants value 2 = version (0x320027, attr 3).
+            gid = filt[8:16]
+            g = self.srv.games.get(gid)
+            w = Writer().u32(0).u32((1 if g else 0) | 0x80000000)
+            if g:
+                at = self.srv.game_attrs(g["attrs"])
+                w.raw(self.srv.game_entry(g))
+                for k in (1, 2, 3):
+                    w.raw(at.get(k, bytes(8))[:8].ljust(8, bytes(1)))
+                blob = at.get(6, b"")[:0xb0].ljust(0xb0, bytes(1))
+                w.u16(0xb0).raw(blob).raw(bytes(2))
+            log(f"GAME JOIN SEARCH {gid.hex()} -> {'found' if g else 'none'}")
+            self.send(0xB3, w.bytes())
+            return
         games = [g for g in self.srv.games.values() if g["host"] is not self][:maxres or 25]
         log(f"GAME SEARCH a={a} max={maxres} n={n} filter={filt.hex()} -> {len(games)} games")
         w = Writer().u32(0).u32(len(games) | 0x80000000)
@@ -451,7 +469,7 @@ class Session:
             acc = self.srv.accounts.get(name)
             target = struct.pack("<II", acc["id"], 0).hex() if acc else ""
             err = "" if acc else "User not found."
-        log(f"FRIEND op {op} by {self.user} -> {self.srv.user_name(target) if target else '-'} ({target})")
+        log(f"FRIEND op {op} by {self.user} -> {self.srv.user_name(target) if target else '-'} ({target}) rest={r.rest().hex()}")
         if op in (0, 9) and not err:
             err = self.srv.friend_request(me, target)
         elif op == 2:
@@ -460,6 +478,27 @@ class Session:
             self.srv.friend_set(me, target, None)
         elif op == 8:
             self.srv.friend_set(me, target, "blocked")
+        elif op == 3:
+            # Invite to my game (FUN_001ed8b0: the inviter has just created it, 0x30).
+            g = next((g for g in self.srv.games.values() if g["host"] is self), None)
+            if g and target:
+                self.srv.invites[(me, target)] = g["id"]
+                self.srv.push_friend(target, me)
+            else:
+                err = "No game to share."
+            log(f"INVITE {self.user} -> {self.srv.user_name(target)}: game {g['id'].hex() if g else '-'}")
+        elif op == 5:
+            # Inviter withdraws the invite (FUN_001ed938; zero id = all of them).
+            for k in [k for k in self.srv.invites if k[0] == me and target in (k[1], "00" * 8)]:
+                del self.srv.invites[k]
+                self.srv.push_friend(k[1], me)
+        elif op in (4, 6):
+            # Invitee answers: 6 accept (FUN_001ed9b0, then joins the game found by
+            # its id), 4 decline (FUN_001ed820). Tell the inviter 0x40000 / 0x80000.
+            if op == 4:
+                self.srv.invites.pop((target, me), None)
+            self.srv.push_friend(target, me, 0x40000 if op == 6 else 0x80000)
+            log(f"INVITE from {self.srv.user_name(target)} {'accepted' if op == 6 else 'declined'} by {self.user}")
         w = Writer().u32(1 if err else 0)
         if err:
             w.wstr(err)
@@ -1226,6 +1265,7 @@ class Server:
         self.sessions = {}
         self.games = {}
         self.next_game = 0
+        self.invites = {}  # (inviter uid hex, invitee uid hex) -> game id
         self.match_players = {}  # match id -> sessions (0x53)
         self.reported = set()  # match ids whose end report was applied
         self.rooms = {}
@@ -1758,6 +1798,39 @@ class Server:
                           .u32(self.friend_flags(who, other)).bytes())
         return ""
 
+    TITLE_ID = 55576  # DAT_009a67f0, also in every packet header (+4)
+
+    def invite_info(self, frm, to):
+        """(flags, title id, game id) of a pending game invite frm -> to. FUN_001ed498
+        lets the invitee accept only if the title id matches its own."""
+        gid = self.invites.get((frm, to))
+        if gid and gid in self.games:
+            return 0x20000, self.TITLE_ID, gid
+        self.invites.pop((frm, to), None)
+        return 0, 0, bytes(8)
+
+    def push_friend(self, to, about, extra=0):
+        """0xc3 to `to` with the current state of friend `about` (+ invite data)."""
+        sess = self.sessions.get(bytes.fromhex(to))
+        if not sess:
+            return
+        flags, title, gid = self.invite_info(about, to)
+        f = (self.friend_flags(to, about) & 0xFFFF) | flags | extra
+        sess.send(0xC3, Writer().raw(bytes.fromhex(about)).u32(f).u16(title)
+                  .raw(gid).u16(0).bytes())
+
+    @staticmethod
+    def game_attrs(attrs: bytes):
+        """0x30 attribute list {u32 id | type flags, u32 len, value} -> {id: raw}."""
+        rd, out = Reader(attrs), {}
+        while len(rd.rest()) >= 8:
+            aid, ln = rd.u32(), rd.u32()
+            if ln > len(rd.rest()):
+                break
+            out[aid & 0xFFFF] = rd.raw(ln)
+            rd.raw((-ln) % 4)
+        return out
+
     def push_presence(self, uid_hex):
         """0xc3 to each online friend: {8-byte id, u32 flags (low 16 bits replace the
         entry's, FUN_001e97f0), u16, u64, u16 len, data}."""
@@ -1766,9 +1839,7 @@ class Server:
         for other, rel in self.accounts.data.get("_friends", {}).get(uid_hex, {}).items():
             sess = self.sessions.get(bytes.fromhex(other))
             if sess and rel in ("friend", "sent", "received"):
-                f = self.friend_flags(other, uid_hex) & 0xFFFF
-                sess.send(0xC3, Writer().raw(bytes.fromhex(uid_hex)).u32(f).u16(0)
-                          .raw(bytes(8)).u16(0).bytes())
+                self.push_friend(other, uid_hex)
 
     def stamp_online(self, acc):
         acc["last_online"] = dt.date.today().isoformat()
