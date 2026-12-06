@@ -763,6 +763,57 @@ class Session:
                 w.raw(nm.ljust(0x10, bytes(1))).u32(lg.get("teams", {}).get(uid_hex, 0))
                 w.u32(rec[0]).u32(rec[1]).u32(0)
             log(f"LEAGUE {lid} standings: {len(rows)} rows")
+        elif code == 12:
+            # "Getting League Settings." (FUN_0018c360 -> FUN_0018af28): u32 league id.
+            # Reply: i32 ok, 0x200 bytes (kept at 0x980150). Only on success does the
+            # settings page (FUN_00160540 / FUN_0017e3c8) read difficulty (entry
+            # +0x55), quarter length (+0x56) and trades / injuries (+0x57 bits 0 / 1).
+            lid = struct.unpack_from("<I", data)[0]
+            lg = next((x for x in leagues if x["id"] == lid), None)
+            blob = bytes.fromhex((lg or {}).get("game_settings", "")).ljust(0x200, bytes(1))[:0x200]
+            w = Writer().u32(1 if lg else 0).raw(blob)
+            log(f"LEAGUE {lid} game settings: {'sent' if lg else 'unknown id'}")
+        elif code == 1:
+            # Save league settings (FUN_0019da00, admin page, FUN_001605c0): 0x20c
+            # bytes {u32 league id, u32 flags = entry +0x54 (+5 difficulty, +6 quarter
+            # minutes, +7 bit 0 trades, bit 1 injuries), u32, 0x200 bytes}. Generic
+            # callback FUN_0019d8a8: i32 1 = ok; the client then posts a news item and
+            # reloads the entry with code 11.
+            lid = struct.unpack_from("<I", data)[0]
+            lg = next((x for x in leagues if x["id"] == lid), None)
+            ok = bool(lg) and me == lg.get("owner") and len(data) >= 12
+            if ok:
+                req = bytearray(bytes.fromhex(lg["request"]).ljust(0x278, bytes(1)))
+                req[0x6c:0x70] = data[4:8]
+                lg["request"] = bytes(req).hex()
+                lg["game_settings"] = data[12:12 + 0x200].hex()
+                self.srv.accounts.save()
+            w = Writer().u32(1 if ok else 0)
+            log(f"LEAGUE {lid} settings saved: {data[4:8].hex() if ok else 'refused'}")
+        elif code == 58:
+            # "Getting Schedule Status." (FUN_0014e2c8 -> FUN_001a2748 -> FUN_001a15a0):
+            # u32 member state +0. Reply: u32 games played in the league. With fixed
+            # opponents (entry bits 32-35 = 1) the admin gets "Advance Schedule" when it
+            # equals games * max members / 2 (FUN_0014f4f8).
+            lg = next((x for x in leagues if x.get("status") in (1, 2) and me in x["members"]), None)
+            n = sum(g["played"] for g in self.srv.league_games(lg)) if lg else 0
+            w = Writer().u32(n)
+            log(f"LEAGUE {lg['id'] if lg else '?'} schedule status: {n} games played")
+        elif code == 57:
+            # "Getting Standings." (FUN_0017dbe8 -> FUN_001a2678 -> FUN_001a14e0): u32
+            # member state +0. Reply: u32 n, n * 8 {u32 bits: 0-9 home points,
+            # 10-19 away points, 20-25 home outcome, 26-31 away outcome (2 = win), u16
+            # home team, u16 away team}; FUN_0017da80 adds each side to the team stats.
+            # n = 0 -> "There are no standings to display at this time."
+            lg = next((x for x in leagues if x.get("status") in (1, 2) and me in x["members"]), None)
+            played = [g for g in self.srv.league_games(lg) if g["played"]] if lg else []
+            w = Writer().u32(len(played))
+            for g in played:
+                hw = g["hs"] > g["as"]
+                bits = ((g["hs"] & 0x3FF) | (g["as"] & 0x3FF) << 10
+                        | (2 if hw else 1) << 20 | (1 if hw else 2) << 26)
+                w.u32(bits).u16(g["home"]).u16(g["away"])
+            log(f"LEAGUE {lg['id'] if lg else '?'} standings (code 57): {len(played)} games")
         elif code == 56:
             # "Getting Scores." (FUN_001a1680 -> FUN_001a07e0): u32 league id, u32 league
             # type, u32 max games. Reply: i32 n, n * {u32 game, u32, u32 home score,
