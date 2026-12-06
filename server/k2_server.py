@@ -809,9 +809,8 @@ class Session:
             played = [g for g in self.srv.league_games(lg) if g["played"]] if lg else []
             w = Writer().u32(len(played))
             for g in played:
-                hw = g["hs"] > g["as"]
                 bits = ((g["hs"] & 0x3FF) | (g["as"] & 0x3FF) << 10
-                        | (2 if hw else 1) << 20 | (1 if hw else 2) << 26)
+                        | (g["ho"] & 0x3F) << 20 | (g["ao"] & 0x3F) << 26)
                 w.u32(bits).u16(g["home"]).u16(g["away"])
             log(f"LEAGUE {lg['id'] if lg else '?'} standings (code 57): {len(played)} games")
         elif code == 56:
@@ -858,7 +857,7 @@ class Session:
                 games = [g for g in games if g["played"] or g["no"] == (week or cur)][-60:]
             w = Writer().u32(len(games))
             for g in games:
-                res = 0 if not g["played"] else (1 if g["hs"] > g["as"] else 2)
+                res = 0 if not g["played"] else (1 if g["ho"] == 2 else 2)
                 w.raw(bytes.fromhex(g["home_uid"])).raw(bytes.fromhex(g["away_uid"]))
                 w.u32(res).u32(g["idx"] + 1).u32(0).u32(g["hs"]).u32(g["as"])
                 w.u16(g["home"]).u16(g["away"])
@@ -866,10 +865,14 @@ class Session:
         elif code == 29:
             # Result of a league game (FUN_0019e4a0, 0x20 bytes: i32 team A, i32 team B,
             # ...); generic callback FUN_0019d8a8 (i32 1 = ok). Fields still to map.
+            # Admin manual result ("Win awarded to {0}"), 0x20 bytes: u32 home
+            # team, u32 away team, u32 league id, u32 game index, u32 game id (code 30
+            # +0x14 = index + 1), u32 home points, u32 away points, u16 home outcome,
+            # u16 away outcome (2 = win, 3 = forfeit loss, as in code 57).
             log(f"LEAGUE RESULT REPORT {data.hex()}")
-            self.srv.accounts.data.setdefault("_league_reports", []).append(data.hex())
-            self.srv.accounts.save()
-            w = Writer().u32(1)
+            ht, at, lid, gidx, gid, hs, as_, ho, ao = struct.unpack_from("<IIIIIIIHH", data)
+            ok = self.srv.league_manual_result(lid, gid - 1 if gid else gidx, ht, at, hs, as_, ho, ao, me)
+            w = Writer().u32(1 if ok else 0)
         elif code == 51:
             # "Getting list of opponents." (FUN_001a2548, leagues with fixed opponents,
             # entry +0x60 bits 32-35 = 1): u32 week (member state +0, code 28), u32 my
@@ -1379,7 +1382,9 @@ class Server:
             out.append({"idx": len(out), "no": no, "home_uid": hu, "away_uid": au,
                         "home": teams.get(hu, 0), "away": teams.get(au, 0),
                         "played": res is not None, "hs": res[0] if res else 0,
-                        "as": res[1] if res else 0})
+                        "as": res[1] if res else 0,
+                        "ho": res[2] if res and len(res) > 3 else (2 if res and res[0] > res[1] else 1),
+                        "ao": res[3] if res and len(res) > 3 else (1 if res and res[0] > res[1] else 2)})
         return out
 
     @staticmethod
@@ -1539,6 +1544,31 @@ class Server:
         self.league_check_season(lg)
         self.accounts.save()
         log(f"LEAGUE {lid} game {week}: {hs}-{as_} saved")
+
+    def league_manual_result(self, lid, idx, ht, at, hs, as_, ho, ao, me):
+        """Admin sets the result of a regular season game (code 29)."""
+        lg = next((x for x in self.accounts.data.get("_leagues", [])
+                   if x.get("id") == lid and x.get("status") == 1), None)
+        if not lg or me not in {lg.get("owner")} | set(lg.get("admins", [])):
+            log(f"LEAGUE {lid} manual result refused")
+            return False
+        g = next((g for g in self.league_games(lg) if g["idx"] == idx), None)
+        if not g or (g["home"], g["away"]) != (ht, at):
+            log(f"LEAGUE {lid} manual result: no game {idx} {ht}/{at}")
+            return False
+        rec = lg.setdefault("record", {})
+        if g["played"]:  # replace an earlier result
+            pw, pl = (g["home_uid"], g["away_uid"]) if g["ho"] == 2 else (g["away_uid"], g["home_uid"])
+            rec.setdefault(pw, [0, 0])[0] -= 1
+            rec.setdefault(pl, [0, 0])[1] -= 1
+        lg.setdefault("results", {})[str(idx)] = [hs, as_, ho, ao]
+        win, lose = (g["home_uid"], g["away_uid"]) if ho == 2 else (g["away_uid"], g["home_uid"])
+        rec.setdefault(win, [0, 0])[0] += 1
+        rec.setdefault(lose, [0, 0])[1] += 1
+        self.league_check_season(lg)
+        self.accounts.save()
+        log(f"LEAGUE {lid} game {g['no']} set by admin: {hs}-{as_}, outcomes {ho}/{ao}")
+        return True
 
     def league_result(self, match: bytes):
         """A finished match between two members of a running league counts as their next
