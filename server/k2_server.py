@@ -845,9 +845,54 @@ class Session:
                                     | (0x80000000 if home else 0))
             w = Writer().u32(len(sent)).raw(w2.bytes())
             log(f"LEAGUE opponents of {self.user} (team {myteam}): {sent}")
-        elif code == 38:
-            # trades (FUN_001a36d0 -> FUN_001a30d8): i32 n, n * 0x30. None.
-            w = Writer().u32(0)
+        elif code == 35:
+            # Trade proposal (FUN_001a3258, 0x48 bytes): 8-byte my id, 8-byte other id,
+            # u32 league id, u32 my team, u32, 5 * u32 my players, 5 * u32 theirs
+            # (-1 = empty). Reply (FUN_001a2d30): i32 0 = proposed.
+            frm, to = data[:8].hex(), data[8:16].hex()
+            lid, team = struct.unpack_from("<II", data, 0x10)
+            give = [v & 0xFFFF for v in struct.unpack_from("<5i", data, 0x1c)]
+            get = [v & 0xFFFF for v in struct.unpack_from("<5i", data, 0x30)]
+            lg = next((x for x in leagues if x["id"] == lid), None)
+            if lg and to in lg["members"]:
+                t = self.srv.new_trade(lg, frm, to, give, get)
+                log(f"LEAGUE {lid} trade {t['id']} proposed by {self.user}: {give} for {get}")
+                w = Writer().u32(0)
+            else:
+                log(f"LEAGUE {lid} trade proposal refused: {data.hex()}")
+                w = Writer().u32(1)
+        elif code == 36:
+            # Trade action (FUN_001a2e90, 0x60 bytes): u32 trade id, u32 action
+            # (1 accept, 2 revoke / decline, 4 admin approves, 5 admin refuses); approve
+            # also carries 2 teams + 10 player ids + 10 u32 the client worked out.
+            # Reply (FUN_001a2de8): i32 != 0 = done.
+            tid, action = struct.unpack_from("<II", data)
+            ok = self.srv.trade_action(tid, action, me)
+            log(f"TRADE {tid} action {action} by {self.user}: {'ok' if ok else 'refused'} "
+                f"{data[8:0x60].hex() if action == 4 else ''}")
+            w = Writer().u32(1 if ok else 0)
+        elif code in (37, 38):
+            # Trade lists, i32 n, n * 0x30 {8-byte proposer, 8-byte other, u32 trade id,
+            # 5 * u16 proposer's players, 5 * u16 other's, 8 bytes}. 37 (FUN_001a3568
+            # -> FUN_001a2f58, request 8-byte user id, u32 league id, u32): the trades
+            # waiting for me or the other team; picking one = accept / decline / revoke.
+            # 38 (FUN_001a36d0 -> FUN_001a30d8, u32 league id): trades both teams
+            # accepted, waiting for an admin; their count is "Pending Trade Requests".
+            if code == 37:
+                uid, lid = data[:8].hex(), struct.unpack_from("<I", data, 8)[0]
+            else:
+                uid, lid = None, struct.unpack_from("<I", data)[0]
+            lg = next((x for x in leagues if x["id"] == lid), None)
+            want = "pending" if code == 37 else "accepted"
+            todo = [t for t in (lg or {}).get("trades", []) if t["status"] == want
+                    and (uid is None or uid in (t["from"], t["to"]))]
+            w = Writer().u32(len(todo))
+            for t in todo:
+                w.raw(bytes.fromhex(t["from"])).raw(bytes.fromhex(t["to"])).u32(t["id"])
+                for v in t["give"] + t["get"]:
+                    w.u16(v)
+                w.raw(bytes(8))
+            log(f"LEAGUE {lid} trades (code {code}): {[t['id'] for t in todo]}")
         elif code == 34:
             # League roster of a team (FUN_001a03b0 / FUN_001a0148 -> FUN_0019fdf8):
             # u32 league id, u32 team. Reply: i32 n, n * 8 {u24 contract (player
@@ -911,14 +956,18 @@ class Session:
             lg = next((x for x in leagues if x["id"] == lid), None)
             if code == 15:
                 # FUN_001a3b40 "Getting User Information." -> FUN_001a37d8:
-                # i32 n, n * {cstr name[0x10], 8-byte user id, u16, u16, 4 bytes pad}
+                # i32 n, n * {cstr name[0x10], 8-byte user id, u16 team, u16 admin,
+                # 4 bytes pad}. Admin != 0 (member record +0x2a, FUN_0019db50) shows the
+                # admin choices, e.g. Approve / Reject Trade.
                 members = lg["members"] if lg else []
+                admins = {lg.get("owner")} | set(lg.get("admins", [])) if lg else set()
                 w = Writer().u32(len(members))
                 for uid_hex in members:
                     acc = self.srv.account_by_uid(bytes.fromhex(uid_hex))
                     nm = (acc["user"] if acc else "?").encode("latin1")[:15]
                     team = lg.get("teams", {}).get(uid_hex, 0)
-                    w.raw(nm.ljust(0x10, bytes(1))).raw(bytes.fromhex(uid_hex)).u16(team).u16(0).u32(0)
+                    w.raw(nm.ljust(0x10, bytes(1))).raw(bytes.fromhex(uid_hex)).u16(team)
+                    w.u16(1 if uid_hex in admins else 0).u32(0)
                 log(f"LEAGUE {lid} members: {len(members)}")
             else:
                 # FUN_001a2150 "Getting League Info." -> FUN_001a10c0: i32 ok (!= 0),
@@ -949,19 +998,95 @@ class Session:
             log(f"LEAGUE RPC code {code}: no answer implemented")
 
     def on_22(self, r):
-        """RPC: u32 code + data. Answer 0xa2: u32 code + data parsed by table 0x9aa050."""
+        """League mail and news RPC: u32 code + data. Answer 0xa2: u32 code + data,
+        parsed by the table at 0x9aa050. Strings are UTF-16 with a 00 00 end, dates
+        4 bytes {u16 year, u8 month, u8 day}, times 4 bytes {u8 h, u8 m, u8 s, u8}.
+        0 (FUN_001f3f00, u32 league id): my messages, u32 n, n * {8-byte sender,
+          8-byte recipient, u32 id, u16 kind, u16 read, date, time, subject, body}.
+        1 (FUN_001f3f48, u32 id): u32 id, body.  2 (FUN_001f3f90): send, u32 league
+          id, u16 kind, 8-byte sender, subject, body, u32 n, n * 8-byte recipients.
+        3 (FUN_001f40b0, u32 id): delete.  4 (FUN_001f41c0, league, page, 0x11):
+          transaction log, u32 n, n * {u32, date, time, u32, u32, u32} (not kept).
+        5 (FUN_001f4258, league, first, 16): admin log, u32 n, n * {8-byte user,
+          subject, text, date, time}.  6 (FUN_001f42f0): league id, text = news.
+        7 (FUN_001f40e8): unread mail, u32 n, n * {u32 league id, u32 count}: the
+          league menu shows it as the news counter (FUN_001f4150).
+        11 (FUN_001f4400): u32 league id, u32 type, u32 len, data, u32 n, n * 8-byte
+          users: an event the server hands on (0xa2 code 11 {league, type, data},
+          FUN_001f3e38 -> FUN_0018b400).  Server pushes: code 8 {u32 league id} =
+          one more unread message (FUN_001f3ce8), code 11 as above."""
         code = r.u32()
-        log(f"RPC request code {code} data {r.rest().hex()}")
-        answers = {
-            0: Writer().u32(0),   # FUN_001f3918: u32 count, records
-            4: Writer().u32(0),   # FUN_001f3a80: u32 count, records
-            5: Writer().u32(0),   # FUN_001f3b58: u32 count, records
-            7: Writer().u32(0),   # FUN_001f3c28: u32 count, (u32 id, u32 n) pairs
-        }
-        if code in answers:
-            self.send(0xA2, Writer().u32(code).raw(answers[code].bytes()).bytes())
+        data = r.rest()
+        log(f"MAIL RPC code {code} data {data[:0x80].hex()}")
+        acc = self.srv.accounts.data
+        me = self.uid.hex() if self.uid else ""
+        mail = acc.setdefault("_mail", [])
+        w = None
+        if code == 0:
+            lid = struct.unpack_from("<I", data)[0]
+            mine = [m for m in mail if m["to"] == me and m["lid"] == lid][-0x40:]
+            w = Writer().u32(len(mine))
+            for m in reversed(mine):
+                w.raw(bytes.fromhex(m["from"])).raw(bytes.fromhex(m["to"])).u32(m["id"])
+                w.u16(m["kind"]).u16(1 if m["read"] else 0)
+                w.raw(self.srv.pack_when(m["when"]))
+                w.wstr(m["subject"][:15]).wstr(m["body"][:127])
+            log(f"MAIL {self.user} league {lid}: {len(mine)} messages")
+        elif code == 1:
+            mid = struct.unpack_from("<I", data)[0]
+            m = next((x for x in mail if x["id"] == mid and x["to"] == me), None)
+            if m:
+                m["read"] = True
+                self.srv.accounts.save()
+            w = Writer().u32(mid).wstr(m["body"] if m else "")
+        elif code == 2:
+            rr = Reader(data)
+            lid, kind, frm = rr.u32(), rr.u16(), rr.raw(8)
+            subject, body = rr.wstr(), rr.wstr()
+            to = [rr.raw(8) for _ in range(rr.u32())]
+            for uid in to:
+                self.srv.post_mail(lid, kind, frm.hex(), uid.hex(), subject, body)
+            log(f"MAIL from {self.user} kind {kind} to {[x.hex() for x in to]}: {subject!r} {body!r}")
+        elif code == 3:
+            mid = struct.unpack_from("<I", data)[0]
+            acc["_mail"] = [m for m in mail if not (m["id"] == mid and m["to"] == me)]
+            self.srv.accounts.save()
+        elif code == 4:
+            w = Writer().u32(0)
+        elif code == 5:
+            lid, first, count = struct.unpack_from("<III", data)
+            lg = next((x for x in acc.get("_leagues", []) if x["id"] == lid), None)
+            news = list(reversed((lg or {}).get("news", [])))[first:first + count]
+            w = Writer().u32(len(news))
+            for n in news:
+                w.raw(bytes.fromhex(n["uid"])).wstr(n["subject"][:15]).wstr(n["text"][:255])
+                w.raw(self.srv.pack_when(n["when"]))
+        elif code == 6:
+            rr = Reader(data)
+            lid, text = rr.u32(), rr.wstr()
+            self.srv.post_news(lid, me, self.user or "", text)
+        elif code == 7:
+            counts = {}
+            for m in mail:
+                if m["to"] == me and not m["read"]:
+                    counts[m["lid"]] = counts.get(m["lid"], 0) + 1
+            w = Writer().u32(len(counts))
+            for lid, n in counts.items():
+                w.u32(lid).u32(min(n, 0x40))
+        elif code == 11:
+            rr = Reader(data)
+            lid, typ = rr.u32(), rr.u32()
+            blob = rr.raw(rr.u32())
+            to = [rr.raw(8) for _ in range(rr.u32())]
+            for uid in to:
+                s2 = self.srv.sessions.get(uid)
+                if s2 and s2 is not self:
+                    s2.send(0xA2, Writer().u32(11).u32(lid).u32(typ).raw(blob).bytes())
+            log(f"LEAGUE {lid} event {typ} {blob.hex()} to {[x.hex() for x in to]}")
         else:
-            log(f"RPC code {code}: no answer implemented")
+            log(f"MAIL RPC code {code}: no answer implemented")
+        if w is not None:
+            self.send(0xA2, Writer().u32(code).raw(w.bytes()).bytes())
 
 
 class Server:
@@ -1012,6 +1137,107 @@ class Server:
         for m in rm["members"]:
             if m is not skip:
                 m.send(ptype, payload)
+
+    @staticmethod
+    def pack_when(when: str) -> bytes:
+        t = dt.datetime.fromisoformat(when)
+        return struct.pack("<HBBBBBB", t.year, t.month, t.day, t.hour, t.minute, t.second, 0)
+
+    def post_mail(self, lid, kind, frm, to, subject, body):
+        acc = self.accounts.data
+        mid = acc.get("_next_mail", 1)
+        acc["_next_mail"] = mid + 1
+        acc.setdefault("_mail", []).append({
+            "id": mid, "lid": lid, "kind": kind, "from": frm, "to": to, "subject": subject,
+            "body": body, "when": dt.datetime.now().isoformat(timespec="seconds"), "read": False})
+        self.accounts.save()
+        s2 = self.sessions.get(bytes.fromhex(to))
+        if s2:
+            s2.send(0xA2, Writer().u32(8).u32(lid).bytes())
+
+    def post_news(self, lid, uid, subject, text):
+        lg = next((x for x in self.accounts.data.get("_leagues", []) if x["id"] == lid), None)
+        if not lg:
+            return
+        lg.setdefault("news", []).append({"uid": uid or "00" * 8, "subject": subject, "text": text,
+                                          "when": dt.datetime.now().isoformat(timespec="seconds")})
+        self.accounts.save()
+        log(f"LEAGUE {lid} news by {subject}: {text!r}")
+
+    def new_trade(self, lg, frm, to, give, get):
+        acc = self.accounts.data
+        tid = acc.get("_next_trade", 1)
+        acc["_next_trade"] = tid + 1
+        teams = lg.get("teams", {})
+        t = {"id": tid, "from": frm, "to": to, "team_from": teams.get(frm, 0),
+             "team_to": teams.get(to, 0), "give": give, "get": get, "status": "pending",
+             "when": dt.datetime.now().isoformat(timespec="seconds")}
+        lg.setdefault("trades", []).append(t)
+        self.accounts.save()
+        return t
+
+    def trade_action(self, tid, action, me):
+        """Trade flow: proposed (pending) -> the other team accepts (accepted) -> an
+        admin approves (done: players move) or refuses. The proposer can revoke and
+        the other team decline while it is pending."""
+        for lg in self.accounts.data.get("_leagues", []):
+            t = next((x for x in lg.get("trades", []) if x["id"] == tid), None)
+            if t:
+                break
+        else:
+            return False
+        st = t["status"]
+        if action == 1 and st == "pending" and me == t["to"]:
+            t["status"] = "accepted"
+        elif action == 2 and st == "pending" and me in (t["from"], t["to"]):
+            t["status"] = "revoked" if me == t["from"] else "declined"
+        elif action == 4 and st == "accepted":
+            self.apply_trade(lg, t)
+            t["status"] = "done"
+        elif action == 5 and st == "accepted":
+            t["status"] = "refused"
+        else:
+            return False
+        self.accounts.save()
+        return True
+
+    def apply_trade(self, lg, t):
+        """Move the players between the two teams' saved lineups (code 40/41 blobs):
+        roster entries (at 0x8c) change team, and in the rows a player who left is
+        replaced by the one who arrived in the same trade slot."""
+        lineups = lg.setdefault("lineups", {})
+        sides = [(str(t["team_from"]), [p for p in t["give"] if p != 0xFFFF],
+                  [p for p in t["get"] if p != 0xFFFF]),
+                 (str(t["team_to"]), [p for p in t["get"] if p != 0xFFFF],
+                  [p for p in t["give"] if p != 0xFFFF])]
+        blobs = {k: bytearray(bytes.fromhex(lineups.get(k, ""))) for k, _, _ in sides}
+        entries = {}
+        for k, out, _ in sides:
+            b = blobs[k]
+            if len(b) >= 0x130:
+                n = min(struct.unpack_from("<I", b, 0x8c)[0], 20)
+                for i in range(n):
+                    e = bytes(b[0x90 + 8 * i:0x98 + 8 * i])
+                    entries[struct.unpack_from("<H", e, 4)[0]] = e
+        for k, out, inc in sides:
+            b = blobs[k]
+            if len(b) < 0x130:
+                log(f"TRADE {t['id']}: no lineup for team {k}, players not moved")
+                continue
+            n = min(struct.unpack_from("<I", b, 0x8c)[0], 20)
+            keep = [bytes(b[0x90 + 8 * i:0x98 + 8 * i]) for i in range(n)]
+            keep = [e for e in keep if struct.unpack_from("<H", e, 4)[0] not in out]
+            keep += [entries.get(p, struct.pack("<IHH", 0, p, 0)) for p in inc]
+            keep = keep[:20]
+            b[0x8c:0x90 + 8 * 20] = struct.pack("<I", len(keep)) + b"".join(keep).ljust(8 * 20, bytes(1))
+            swap = dict(zip(out, inc))
+            for i in range(35):
+                pid = struct.unpack_from("<I", b, i * 4)[0]
+                if pid in out:
+                    struct.pack_into("<I", b, i * 4, swap.get(pid, 0xFFFFFFFF))
+            lineups[k] = bytes(b).hex()
+        log(f"TRADE {t['id']} done: team {t['team_from']} gives {t['give']}, "
+            f"team {t['team_to']} gives {t['get']}")
 
     @staticmethod
     def fix_lineup(blob: bytes) -> bytes:
