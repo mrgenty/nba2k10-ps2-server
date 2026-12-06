@@ -474,16 +474,20 @@ class Session:
             err = self.srv.friend_request(me, target)
         elif op == 2:
             self.srv.friend_set(me, target, "friend")
+            self.srv.forward_op(target, 2, me)
         elif op in (1, 7):
             self.srv.friend_set(me, target, None)
+            self.srv.forward_op(target, op, me)
         elif op == 8:
             self.srv.friend_set(me, target, "blocked")
+            self.srv.forward_op(target, 8, me)
         elif op == 3:
             # Invite to my game (FUN_001ed8b0: the inviter has just created it, 0x30).
             g = next((g for g in self.srv.games.values() if g["host"] is self), None)
             if g and target:
                 self.srv.invites[(me, target)] = g["id"]
-                self.srv.push_friend(target, me)
+                self.srv.push_friend(target, me)  # title + game id first
+                self.srv.forward_op(target, 3, me)
             else:
                 err = "No game to share."
             log(f"INVITE {self.user} -> {self.srv.user_name(target)}: game {g['id'].hex() if g else '-'}")
@@ -491,13 +495,13 @@ class Session:
             # Inviter withdraws the invite (FUN_001ed938; zero id = all of them).
             for k in [k for k in self.srv.invites if k[0] == me and target in (k[1], "00" * 8)]:
                 del self.srv.invites[k]
-                self.srv.push_friend(k[1], me)
+                self.srv.forward_op(k[1], 5, me)
         elif op in (4, 6):
             # Invitee answers: 6 accept (FUN_001ed9b0, then joins the game found by
             # its id), 4 decline (FUN_001ed820). Tell the inviter 0x40000 / 0x80000.
             if op == 4:
                 self.srv.invites.pop((target, me), None)
-            self.srv.push_friend(target, me, 0x40000 if op == 6 else 0x80000)
+            self.srv.forward_op(target, op, me)
             log(f"INVITE from {self.srv.user_name(target)} {'accepted' if op == 6 else 'declined'} by {self.user}")
         w = Writer().u32(1 if err else 0)
         if err:
@@ -1789,6 +1793,7 @@ class Server:
             return "Already on your friends list."
         if cur == "received":  # they asked first: become friends
             self.friend_set(me, target, "friend")
+            self.forward_op(target, 2, me)
             return ""
         self.friend_set(me, target, "sent")
         for who, other in ((target, me), (me, target)):
@@ -1808,6 +1813,15 @@ class Server:
             return 0x20000, self.TITLE_ID, gid
         self.invites.pop((frm, to), None)
         return 0, 0, bytes(8)
+
+    def forward_op(self, to, op, about):
+        """Push 0x40 {u32 op, 8-byte id} to `to` (FUN_001e98a0): what friend `about`
+        did. 1 / 7 / 8 remove the entry, 2 request accepted (clears 0x100000), 3 game
+        invite received (0x20000 + notice), 4 invite declined (0x80000), 5 invite
+        withdrawn (clears 0x20000), 6 invite accepted (0x40000)."""
+        sess = self.sessions.get(bytes.fromhex(to)) if to else None
+        if sess:
+            sess.send(0x40, Writer().u32(op).raw(bytes.fromhex(about)).bytes())
 
     def push_friend(self, to, about, extra=0):
         """0xc3 to `to` with the current state of friend `about` (+ invite data)."""
