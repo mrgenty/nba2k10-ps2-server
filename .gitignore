@@ -1,0 +1,16 @@
+# Game data / dumps never go in the repo
+*.iso
+*.bin
+*.elf
+recon/
+logs/
+__pycache__/
+vendor/
+data/
+
+# Client patches stay local
+patches/
+tools/dnas_patch.py
+tools/p2p_patch.py
+tools/text_patch.py
+tools/iso_patch.py
