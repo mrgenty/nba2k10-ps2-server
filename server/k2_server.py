@@ -762,16 +762,23 @@ class Session:
             # u32, u32 score A, u32 score B, u16 team A, u16 team B}. The first unplayed
             # game is the next opponent (FUN_0018bd48), A plays at home (FUN_0017a6b0),
             # played games count as "%d of %d Games Played" (FUN_001a2428).
-            # The request carries the week (member state +0, code 28): only that
-            # week's games are sent (all 82 at once = 3288 bytes hang the league menu).
+            # 30 (Programma, FUN_0016f0e0) = u32 state +0, u32 shown week (starts at
+            # state +10): only that week's games. 31 (league page, FUN_00163348) =
+            # 8-byte user id, u32 state +0, u32 0: the played games (counted for
+            # "%d of %d Games Played") plus the current week's. Never all 82 at once
+            # (3288 bytes hang the league menu).
             uid_hex = data[:8].hex() if code == 31 else me
-            week = struct.unpack_from("<I", data, 8 if code == 31 else 0)[0] if len(data) >= 12 or code == 30 else 0
+            if code == 30:
+                week = struct.unpack_from("<I", data, 4 if len(data) >= 8 else 0)[0]
+            else:
+                week = struct.unpack_from("<I", data, 8)[0] if len(data) >= 12 else 0
             lg = next((x for x in leagues if x.get("status") == 1 and uid_hex in x["members"]), None)
             games = [g for g in self.srv.league_games(lg) if uid_hex in (g["home_uid"], g["away_uid"])] if lg else []
-            if week:
+            if code == 30:
                 games = [g for g in games if g["no"] == week]
             else:
-                games = games[:20]
+                cur = next((g["no"] for g in games if not g["played"]), None)
+                games = [g for g in games if g["played"] or g["no"] == (week or cur)][-60:]
             w = Writer().u32(len(games))
             for g in games:
                 res = 0 if not g["played"] else (1 if g["hs"] > g["as"] else 2)
@@ -894,11 +901,15 @@ class Session:
                 # with codes 30/31), +4 6 bytes (date?), +10 u8, +11 u8. +10 must be
                 # != 0 for a lobby challenge to start as a LEAGUE game (FUN_0018e1f8,
                 # otherwise "unranked"); notification type 1 steps it up to +11
-                # (FUN_0018b400). We send week = games played + 1, today, 1, 1.
-                played = sum(g["played"] for g in self.srv.league_games(lg)) if lg and lg.get("status") == 1 else 0
-                w = Writer().u32(1 if lg else 0).u32(played + 1)
+                # (FUN_0018b400). We send the current week, today, current week, weeks.
+                # +10 = current week (the Programma opens on it, FUN_0016f0a0), +11 =
+                # number of weeks (FUN_0016e098, the week selector wraps there).
+                games = self.srv.league_games(lg) if lg and lg.get("status") == 1 else []
+                weeks = max((g["no"] for g in games), default=1)
+                cur = next((g["no"] for g in games if not g["played"]), weeks)
+                w = Writer().u32(1 if lg else 0).u32(cur)
                 today = dt.date.today()  # shown in the schedule as u16 year, month, day
-                w.u16(today.year).u16(today.month).u16(today.day).u8(1).u8(1)
+                w.u16(today.year).u16(today.month).u16(today.day).u8(min(cur, 255)).u8(min(weeks, 255))
                 log(f"LEAGUE {lid} info: {'found' if lg else 'unknown id'}")
         if w is not None:
             self.send(0xA1, Writer().u32(code).raw(w.bytes()).bytes(), seq=self.cur_seq)
