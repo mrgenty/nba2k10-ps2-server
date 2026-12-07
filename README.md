@@ -80,3 +80,8 @@ it is patched to skip it. Client patches are not distributed with this repositor
 
 This project is not affiliated with or endorsed by 2K, Visual Concepts or Sony.
 It contains no copyrighted game code or data.
+
+## License
+
+[AGPL-3.0](LICENSE). If you run a modified version of the server for other people,
+make your changes available to them.
