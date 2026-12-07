@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """
-k2_server.py - First NBA 2K10 (PS2) game server on TCP 3659 (see k2_crypto.py).
+k2_server.py - NBA 2K10 (PS2) online server on TCP 3659 (transport: k2_crypto.py).
 
-Implemented:
-    handshake (16-byte session key), packet framing, stream cipher
-    type 1 login   -> 0x83 challenge -> type 3 answer -> 0x81 result
-    type 2 create  -> 0x82 result
-    type 0x7e keepalive -> 0x7e
-Everything else is logged (plain, decrypted) to logs/k2.log for the next steps.
-Accounts are stored in data/accounts.json.
+Accounts and login, user records and leaderboards, roster check, lobbies and
+challenges, quick match, peer info for the P2P game (UDP 23658), end-of-game
+reports, leagues (schedule, standings, playoffs, trades, news, admin), friends
+and game invites. Protocol notes: docs/FINDINGS.md.
+
+Every packet is logged (decrypted) to logs/k2.log. State is stored in
+data/accounts.json.
 
 Usage: python server/k2_server.py [--port 3659] [--accept-any]
 """
